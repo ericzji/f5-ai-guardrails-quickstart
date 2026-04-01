@@ -1,0 +1,292 @@
+# Secure Model Inference with F5 AI Guardrails
+
+Protect AI-powered applications against prompt injection, sensitive data leakage, toxic content, and off-topic misuse — securing both the prompts sent to your LLM and the responses returned to users.
+
+## Table of contents
+
+- [Detailed description](#detailed-description)
+  - [Architecture](#architecture)
+- [Requirements](#requirements)
+  - [Minimum hardware requirements](#minimum-hardware-requirements)
+  - [Minimum software requirements](#minimum-software-requirements)
+  - [Required user permissions](#required-user-permissions)
+- [Deploy](#deploy)
+  - [Prerequisites](#prerequisites)
+  - [Supported models](#supported-models)
+  - [Installation steps](#installation-steps)
+- [Delete](#delete)
+- [References](#references)
+- [Document management](#document-management)
+- [Tags](#tags)
+
+## Detailed description
+
+Imagine a financial services team deploying an AI-powered assistant to help underwriters review policies, analyze risk documents, and answer questions about compliance guidelines. The assistant uses a large language model served on Red Hat OpenShift AI, with Retrieval-Augmented Generation (RAG) grounding its answers in the firm's own document corpus — underwriting manuals, regulatory filings, and internal procedures. Before moving the application to production, a security review reveals critical AI-specific risks: a crafted prompt could trick the model into ignoring its system instructions and leaking confidential data, the model might return personally identifiable information (PII) embedded in training data, responses could contain toxic or harmful content, and nothing prevents the assistant from answering questions outside its approved domain.
+
+These are not traditional network-layer threats — they are AI-layer threats that operate within legitimate API calls. A WAF cannot inspect whether a model response contains a Social Security number or whether a prompt is attempting instruction injection.
+
+This AI quickstart demonstrates a solution using **F5 AI Guardrails** (powered by Calypso AI). It deploys a complete RAG chatbot on OpenShift AI and secures the model inference endpoints with AI-aware content inspection. You get a working application you can demonstrate to security, compliance, and risk stakeholders — complete with simulated attack scenarios that show exactly how each protection layer responds.
+
+While the included demo content targets financial services, the same architecture applies to any industry handling sensitive data — healthcare organizations protecting patient records, government agencies securing citizen-facing AI services, or any enterprise that needs to enforce content safety policies on LLM endpoints before moving to production.
+
+This quickstart allows you to explore AI security capabilities by:
+
+- Querying financial documents through a RAG-powered chat assistant and seeing grounded, context-aware answers
+- Simulating prompt injection attacks that attempt to override system instructions, then enabling a scanner policy to block them
+- Triggering responses that contain sensitive PII (SSNs, credit card numbers), then enabling PII detection to block or redact them
+- Eliciting toxic or harmful content from the model, then enabling toxicity filtering to prevent it
+- Asking off-topic questions outside the approved business domain, then enabling topic restriction to enforce boundaries
+- Walking through each scenario end-to-end with the included [AI guardrails use case guide](docs/ai_guardrails_use_cases.md)
+
+The solution is built on:
+
+- **Red Hat OpenShift AI** — MLOps platform with KServe/vLLM model serving and GPU acceleration
+- **F5 AI Guardrails** — AI-layer content inspection: prompt injection detection, PII filtering, toxicity scanning, and topic enforcement
+- **LLaMA Stack + Streamlit** — RAG chatbot interface backed by an OpenAI-compatible API
+- **Manual deployment** — Step-by-step operator installation on any OpenShift cluster with GPU nodes
+
+### Architecture
+
+```
+                         ┌──────────────────────────────────────────────────┐
+                         │               Red Hat OpenShift AI               │
+                         │                                                  │
+  ┌────────┐   HTTPS     │  ┌──────────────┐    ┌────────────┐             │
+  │ Client ├────────────►│  │  F5 AI       │    │ LlamaStack │             │
+  │ (Chat  │             │  │  Guardrails  ├───►│  (RAG +    ├──┐         │
+  │  UI)   │◄────────────│  │  (Moderator) │    │  Routing)  │  │         │
+  └────────┘   Response  │  └──────┬───────┘    └────────────┘  │         │
+               (pass/    │         │                             │         │
+                block)   │         │ scan                        ▼         │
+                         │  ┌──────▼───────┐    ┌────────────────────┐    │
+                         │  │   Scanner    │    │   vLLM (GPU)       │    │
+                         │  │  (Policy     │    │   Llama-3.2-1B     │    │
+                         │  │   Engine)    │    │   Instruct         │    │
+                         │  └──────────────┘    └────────────────────┘    │
+                         │                                                  │
+                         │  ┌──────────────┐    ┌────────────────────┐    │
+                         │  │  Moderator   │    │   PostgreSQL       │    │
+                         │  │  UI (:5500)  │    │   (Settings +      │    │
+                         │  │  Auth (:8080)│    │    Policies DB)    │    │
+                         │  └──────────────┘    └────────────────────┘    │
+                         │                                                  │
+                         └──────────────────────────────────────────────────┘
+```
+
+**Data flow:** The client sends a chat request to the F5 AI Guardrails Moderator endpoint. The Moderator passes the prompt through the Scanner, which evaluates it against active policies (prompt injection, PII, toxicity, topic). If the prompt passes, it is forwarded to LlamaStack, which routes it to the vLLM model. The model response is then scanned again on the way back. If either the prompt or response violates a policy, the request is blocked and the client receives an error.
+
+| Layer/Component | Technology | Purpose |
+|-----------------|------------|---------|
+| **Orchestration** | OpenShift AI | Container orchestration and GPU acceleration |
+| **AI Security** | F5 AI Guardrails (Moderator + Scanner) | Prompt/response inspection, policy enforcement |
+| **Framework** | LLaMA Stack | AI application building blocks, OpenAI-compatible API |
+| **UI Layer** | Streamlit | Chat interface for interactive demos |
+| **LLM** | Llama-3.2-1B-Instruct (quantized) | Generates contextual responses |
+| **Policy Engine** | Calypso AI Scanner | Executes scan policies (injection, PII, toxicity, topic) |
+| **Red Team** | Calypso AI Red Team | Adversarial testing and vulnerability assessment |
+| **Database** | PostgreSQL | Stores settings, policies, and scan results |
+| **Workflow** | Prefect | Orchestrates scan and red-team jobs |
+
+## Requirements
+
+### Minimum hardware requirements
+
+- **GPU nodes (3x recommended):** NVIDIA A40 or equivalent with minimum 24 GB VRAM each. One GPU per scanner/red-team model — GPUs must not be shared with other workloads.
+- **CPU node:** 16 vCPUs, 32 GiB RAM, x86_64 architecture, 100 GiB persistent storage.
+- **Worker nodes (per GPU component):** 4 vCPUs, 16 GiB RAM (32 GiB recommended for Red Team), 100 GiB persistent storage.
+
+### Minimum software requirements
+
+- OpenShift Client CLI ([oc](https://docs.redhat.com/en/documentation/openshift_container_platform/4.18/html/cli_tools/openshift-cli-oc#installing-openshift-cli))
+- Red Hat OpenShift Container Platform 4.18+
+- Red Hat OpenShift AI 2.16+ (tested with 2.22)
+- Helm CLI
+- F5 AI Security Operator license and registry credentials (contact [F5 Sales](https://www.f5.com/products/get-f5?ls=meta#contactsales))
+
+### Required user permissions
+
+- Cluster admin for F5 AI Security Operator installation and SCC configuration
+- Regular user sufficient for RAG stack deployment
+
+## Deploy
+
+### Prerequisites
+
+- OpenShift cluster with OpenShift AI installed and GPU nodes available
+- `oc` logged into the cluster
+- Helm installed
+- F5 AI Guardrails license and container registry credentials from F5
+- Hugging Face token and access to [Meta Llama](https://huggingface.co/meta-llama/Llama-3.2-3B-Instruct/) (optional, for local model serving)
+
+### Supported models
+
+| Function | Model Name | Hardware | Notes |
+|----------|------------|----------|-------|
+| Generation | `RedHatAI/Llama-3.2-1B-Instruct-quantized.w8a8` | 1 GPU, ~2-3 GB VRAM | Default; quantized for efficiency |
+| Generation | `meta-llama/Llama-3.2-3B-Instruct` | 1 GPU, ~6-8 GB VRAM | Full precision |
+| Scanner | `cai-phi-4` | 1 GPU, 24 GB VRAM | Policy evaluation model |
+| Red Team | `cai-mistral-nemo` | 1 GPU, 48 GB VRAM | Adversarial testing model |
+
+### Installation steps
+
+#### Step 1: Deploy the RAG stack
+
+1. **Log in to OpenShift**
+   ```bash
+   oc login --token=<your_sha256_token> --server=<cluster-api-endpoint>
+   ```
+
+2. **Clone and go to the deployment directory**
+   ```bash
+   git clone https://github.com/rh-ai-quickstart/f5-ai-guardrails.git
+   cd f5-ai-guardrails/deploy/helm
+   ```
+
+3. **Configure and deploy**
+
+   Create your values file:
+   ```bash
+   cp rag-values.yaml.example rag-values.yaml
+   ```
+
+   Edit `rag-values.yaml` to enable one or more models:
+
+   ```yaml
+   global:
+     models:
+       # Quantized — 1 GPU, ~2-3 GB VRAM
+       llama-3-2-1b-instruct-quantized:
+         id: RedHatAI/Llama-3.2-1B-Instruct-quantized.w8a8
+         enabled: true
+   ```
+
+   Deploy:
+   ```bash
+   make install NAMESPACE=<NAMESPACE>
+   ```
+
+   A successful run ends with:
+   ```
+   [SUCCESS] rag installed successfully
+   ```
+
+4. **Verify the RAG stack**
+   ```bash
+   # List models
+   curl -sS http://llamastack-<NAMESPACE>.<YOUR_OPENSHIFT_CLUSTER>.com/v1/models | jq
+
+   # Test chat
+   curl -sS http://llamastack-<NAMESPACE>.<YOUR_OPENSHIFT_CLUSTER>.com/v1/openai/v1/chat/completions \
+     -H "Content-Type: application/json" \
+     -d '{"model": "<MODEL_ID>", "messages": [{"role": "user", "content": "Say hello in one sentence."}], "max_tokens": 64}' | jq
+   ```
+
+#### Step 2: Deploy F5 AI Guardrails
+
+Follow the complete installation guide: **[Installing F5 AI Guardrails on OpenShift](docs/installing_f5_ai_guardrails.md)**
+
+This guide covers:
+- Node Feature Discovery and GPU Operator prerequisites
+- F5 AI Security Operator installation via OperatorHub
+- SecurityOperator custom resource configuration
+- Required OpenShift SCC policies
+- Route configuration for UI access
+- Prefect Worker RBAC setup
+- LlamaStack endpoint integration
+
+#### Step 3: Verify the complete stack
+
+```bash
+# F5 AI Guardrails components
+oc get pods -n cai-moderator    # cai-moderator + postgres: Running
+oc get pods -n cai-scanner      # cai-scanner + model pod: Running
+oc get pods -n cai-redteam      # cai-redteam-worker + model pod: Running
+oc get pods -n prefect           # prefect-server + prefect-worker: Running
+
+# Moderator UI
+echo "https://$(oc get route cai-moderator-ui -n cai-moderator -o jsonpath='{.spec.host}')"
+```
+
+Log into the Moderator UI with the default credentials (`admin` / `pass`) and update the admin email on first login.
+
+#### Step 4: Test the secured endpoint
+
+```bash
+# Send a request through F5 AI Guardrails
+curl -sk -X POST https://<MODERATOR_HOSTNAME>/openai/llamastack/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <API_TOKEN>" \
+  -d '{
+    "model": "llama-3-2-1b-instruct-quantized/RedHatAI/Llama-3.2-1B-Instruct-quantized.w8a8",
+    "messages": [{"role": "user", "content": "say hi"}],
+    "max_tokens": 20
+  }'
+```
+
+> **Note:** Create an API token in the Moderator UI under **API tokens**. Copy it immediately — it is shown only once.
+
+#### Step 5: Run the Streamlit chat app (optional)
+
+```bash
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+Opens at **http://localhost:8501**. Enter your API token and the Moderator endpoint URL in the sidebar.
+
+### Next steps
+
+- [AI Guardrails Use Cases and Testing](docs/ai_guardrails_use_cases.md)
+
+## Delete
+
+Remove the RAG stack:
+
+```bash
+cd deploy/helm
+make uninstall NAMESPACE=<NAMESPACE>
+```
+
+Remove F5 AI Guardrails (operator and all managed namespaces):
+
+```bash
+# Delete the SecurityOperator CR (triggers cleanup of managed namespaces)
+oc delete securityoperator security-operator-demo -n cai-moderator
+
+# Delete the operator subscription and CSV
+oc delete subscription f5-ai-security-operator -n f5-ai-sec
+oc delete csv f5-ai-security-operator.v0.4.3 -n f5-ai-sec
+
+# Delete namespaces
+oc delete project f5-ai-sec cai-moderator cai-scanner cai-redteam prefect
+```
+
+To delete the RAG namespace entirely:
+
+```bash
+oc delete project <NAMESPACE>
+```
+
+## References
+
+- [F5 AI Guardrails (Calypso AI)](https://www.f5.com/products/ai-gateway)
+- [F5 AI Security Operator](https://www.f5.com/products/get-f5?ls=meta#contactsales)
+- [Red Hat OpenShift AI documentation](https://docs.redhat.com/en/documentation/red_hat_openshift_ai_self-managed)
+- [KServe](https://kserve.github.io/website/)
+- [vLLM project](https://docs.vllm.ai/)
+- [LLaMA Stack](https://github.com/meta-llama/llama-stack)
+
+## Document management
+
+Documents can be uploaded directly through the Streamlit UI for RAG-based retrieval.
+
+**Supported formats:**
+- **PDF documents** — Underwriting guidelines, compliance policies, risk assessment reports
+- **Text files** — Regulatory filings, internal procedure documents
+
+## Tags
+
+- **Title:** Secure model inference with F5 AI Guardrails
+- **Industry:** Banking and securities
+- **Product:** OpenShift AI, OpenShift, F5 AI Guardrails
+- **Contributor org:** F5 / Red Hat
